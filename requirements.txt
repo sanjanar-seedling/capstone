@@ -1,0 +1,8 @@
+langchain
+groq
+fastapi
+uvicorn
+python-dotenv
+google-api-python-client
+oauth2client
+requests

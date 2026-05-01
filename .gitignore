@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.pyc
+.env
+env/
+venv/
+.venv/
+
+# Data and local state
+/data/
+data/
+*.sqlite3
+
+# Editor
+.vscode/
+.idea/
+
+# Mac
+.DS_Store
+node_modules/
+frontend/node_modules/
+.venv/
+.env
