@@ -1,4 +1,5 @@
 export const API_BASE = process.env.NEXT_PUBLIC_API_BASE || 'http://localhost:8000/api'
+const API_KEY = process.env.NEXT_PUBLIC_API_KEY || undefined
 
 export type Email = {
   id?: string
@@ -23,6 +24,14 @@ export type Email = {
     sentiment?: string
     intent?: string
     confidence?: number
+  }
+  recommended_action?: {
+    action?: 'reply' | 'schedule' | 'resolve' | 'follow_up' | string
+    priority?: string
+    adjusted_priority?: string
+    adjustment_reason?: string
+    confidence?: number
+    reasons?: string[]
   }
 }
 
@@ -59,7 +68,9 @@ export type FounderBrief = {
 }
 
 export async function fetchEmails(): Promise<Email[]> {
-  const response = await fetch(`${API_BASE}/emails`, { cache: 'no-store' })
+  const headers: Record<string, string> = {}
+  if (API_KEY) headers['x-api-key'] = API_KEY
+  const response = await fetch(`${API_BASE}/emails`, { cache: 'no-store', headers })
   if (!response.ok) throw new Error('Failed to fetch emails')
   const data = await response.json()
 
@@ -88,6 +99,7 @@ export async function fetchEmails(): Promise<Email[]> {
       sentiment: classification.sentiment,
       intent: classification.intent,
       classification,
+      recommended_action: item?.recommended_action,
       score,
       summary: summaryText,
       priority: score?.priority,
@@ -96,7 +108,9 @@ export async function fetchEmails(): Promise<Email[]> {
 }
 
 export async function fetchBrief(): Promise<FounderBrief> {
-  const response = await fetch(`${API_BASE}/brief`, { cache: 'no-store' })
+  const headers: Record<string, string> = {}
+  if (API_KEY) headers['x-api-key'] = API_KEY
+  const response = await fetch(`${API_BASE}/brief`, { cache: 'no-store', headers })
   if (!response.ok) throw new Error('Failed to fetch brief')
   const data = await response.json()
   return {
@@ -127,20 +141,45 @@ export async function fetchBrief(): Promise<FounderBrief> {
   }
 }
 
-export async function createReply(email: Email): Promise<{ reply?: string } | string> {
+export async function createReply(email: Email, mode?: string): Promise<{ reply?: string } | string> {
   const category = email.classification?.category || email.category || ''
   const sentiment = email.classification?.sentiment || email.sentiment || 'Neutral'
   const emailText = email.body || email.summary || email.subject || ''
+  const sender = email.sender || email.from || ''
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+  if (API_KEY) headers['x-api-key'] = API_KEY
   const response = await fetch(`${API_BASE}/reply`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers,
     body: JSON.stringify({
       email: emailText,
       category,
       sentiment,
+      mode,
+      sender,
       id: email.id || email.subject || email.sender,
     }),
   })
   if (!response.ok) throw new Error('Failed to generate reply')
+  return response.json()
+}
+
+export async function createGmailDraft(to: string, subject: string, body: string, userId?: string): Promise<{ status: string; message: string; draft_id?: string }> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+  if (API_KEY) headers['x-api-key'] = API_KEY
+  const response = await fetch(`${API_BASE}/gmail/create-draft`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      to,
+      subject,
+      body,
+      user_id: userId || 'default_user',
+    }),
+  })
+  if (!response.ok) {
+    const error = await response.json().catch(() => ({}))
+    throw new Error(error.detail || 'Failed to create Gmail draft')
+  }
   return response.json()
 }

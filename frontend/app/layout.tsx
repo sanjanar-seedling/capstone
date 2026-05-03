@@ -1,5 +1,6 @@
 import type { Metadata } from 'next'
 import './globals.css'
+import Shell from '../components/Shell'
 
 export const metadata: Metadata = {
   title: 'Founders Intelligence Agent',
@@ -13,7 +14,9 @@ export default function RootLayout({
 }>) {
   return (
     <html lang="en">
-      <body>{children}</body>
+      <body className="min-h-screen bg-[color:var(--bg)]">
+        <Shell>{children}</Shell>
+      </body>
     </html>
   )
 }

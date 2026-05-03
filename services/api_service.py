@@ -1,10 +1,75 @@
 from fastapi import APIRouter, HTTPException, Query, Body, Depends, Header
+from fastapi.responses import RedirectResponse, JSONResponse
 import json
 from .schemas import (
     ReplyRequest, BriefRequest, EmailsResponse, BriefResponse, ReplyResponse,
-    AnalyzeRequest, AnalyzeResponse, RecommendationModel
+    AnalyzeRequest, AnalyzeResponse, RecommendationModel, GmailDraftRequest, GmailDraftResponse
 )
 import os
+import time
+
+# In-memory token storage (use a database in production)
+_oauth_tokens = {}
+
+def store_oauth_tokens(user_id: str, tokens: dict):
+    """Store OAuth tokens in memory with expiration timestamp."""
+    # Add expiration timestamp if not present
+    if "expires_at" not in tokens and "expires_in" in tokens:
+        tokens["expires_at"] = time.time() + tokens["expires_in"]
+    _oauth_tokens[user_id] = tokens
+
+def get_oauth_tokens(user_id: str):
+    """Retrieve OAuth tokens from memory."""
+    return _oauth_tokens.get(user_id)
+
+async def refresh_oauth_token(user_id: str) -> dict | None:
+    """Refresh OAuth token using refresh_token if access_token is expired.
+    
+    Returns:
+        Updated tokens dict if successful, None if refresh failed.
+    """
+    tokens = get_oauth_tokens(user_id)
+    if not tokens or not tokens.get("refresh_token"):
+        return None
+    
+    client_id = os.getenv("GOOGLE_CLIENT_ID")
+    client_secret = os.getenv("GOOGLE_CLIENT_SECRET")
+    
+    if not client_id or not client_secret:
+        return None
+    
+    try:
+        import httpx
+        async with httpx.AsyncClient() as client:
+            response = await client.post(
+                "https://oauth2.googleapis.com/token",
+                data={
+                    "client_id": client_id,
+                    "client_secret": client_secret,
+                    "refresh_token": tokens["refresh_token"],
+                    "grant_type": "refresh_token",
+                },
+            )
+            response.raise_for_status()
+            new_tokens = response.json()
+    except Exception:
+        return None
+    
+    # Update tokens with new access_token
+    updated_tokens = {
+        **tokens,
+        "access_token": new_tokens.get("access_token"),
+        "token_type": new_tokens.get("token_type", "Bearer"),
+    }
+    
+    # Update expiration timestamp
+    if "expires_in" in new_tokens:
+        updated_tokens["expires_at"] = time.time() + new_tokens["expires_in"]
+    
+    # Store updated tokens
+    store_oauth_tokens(user_id, updated_tokens)
+    
+    return updated_tokens
 
 
 def _require_api_key(x_api_key: str = Header(None)):
@@ -103,6 +168,34 @@ async def analyze_email(payload: AnalyzeRequest = Body(...), _=Depends(_require_
         summary = summ_obj.get("summary", "(summary unavailable)")
     except Exception:
         summary = "(summary unavailable)"
+
+    # Step 3.5: Store contact memory and apply sender-aware priority influence
+    try:
+        from utils.persistent_memory import register_contact_interaction
+
+        contact = register_contact_interaction(
+            email_dict.get("from"),
+            classification=classification,
+            subject=email.subject,
+            summary=summary,
+            importance_score=score_value,
+            name=email.sender,
+        )
+        contact_category = (contact.get("category") or "").strip().lower()
+        contact_importance = int(contact.get("importance_score", 0) or 0)
+        if contact_importance > score_value:
+            score_value = contact_importance
+        if contact_category == "investor":
+            priority = "high"
+            score_reasons.append("Known investor contact from memory")
+        elif contact_category == "customer":
+            priority = "high"
+            score_reasons.append("Known customer contact from memory")
+        elif contact_category in ("lead", "partner") and priority == "low":
+            priority = "medium"
+            score_reasons.append(f"Known {contact_category} contact from memory")
+    except Exception:
+        pass
     
     # Step 4: Recommend action
     try:
@@ -185,6 +278,7 @@ async def get_emails(top: int = Query(10, description="Number of emails to fetch
     processed = []
     for e in emails:
         body = e.get("body", "")
+        sender = e.get("from", "")
 
         # classify
         try:
@@ -249,6 +343,58 @@ async def get_emails(top: int = Query(10, description="Number of emails to fetch
             "business_impact": summ.get("business_impact", "")
         }
 
+        try:
+            from utils.persistent_memory import register_contact_interaction
+            from decision_engine import load_preferences, recommend_action
+
+            contact = register_contact_interaction(
+                sender,
+                classification=classification["category"],
+                subject=e.get("subject"),
+                summary=summary_safe["summary"],
+                importance_score=score_value,
+                name=sender,
+            )
+            contact_category = (contact.get("category") or "").lower()
+            contact_importance = int(contact.get("importance_score", 0) or 0)
+            if contact_importance > score_value:
+                score_value = contact_importance
+            if contact_category == "investor":
+                priority_norm = "high"
+                reasons.append("Known investor contact from memory")
+            elif contact_category == "customer":
+                priority_norm = "high"
+                reasons.append("Known customer contact from memory")
+            elif contact_category in ("lead", "partner") and priority_norm == "low":
+                priority_norm = "medium"
+                reasons.append(f"Known {contact_category} contact from memory")
+        except Exception:
+            pass
+
+        try:
+            from decision_engine import load_preferences, recommend_action
+
+            recommendation = recommend_action(
+                email={
+                    "subject": e.get("subject"),
+                    "body": e.get("body"),
+                    "from": e.get("from"),
+                },
+                classification=classification["category"],
+                score_data=score_safe,
+                summary=summary_safe["summary"],
+                preferences=load_preferences(),
+            )
+        except Exception:
+            recommendation = {
+                "action": "follow_up",
+                "priority": priority_norm,
+                "adjusted_priority": priority_norm,
+                "adjustment_reason": "Fallback recommendation",
+                "confidence": 50,
+                "reasons": reasons[:3] or ["Unable to generate recommendation"],
+            }
+
         email_model = {
             "id": e.get("id"),
             "from": e.get("from"),
@@ -257,7 +403,13 @@ async def get_emails(top: int = Query(10, description="Number of emails to fetch
             "date": e.get("date")
         }
 
-        processed_item = {"email": email_model, "classification": classification, "score": score_safe, "summary": summary_safe}
+        processed_item = {
+            "email": email_model,
+            "classification": classification,
+            "score": score_safe,
+            "summary": summary_safe,
+            "recommended_action": recommendation,
+        }
         processed.append(processed_item)
 
     return {"count": len(processed), "items": processed}
@@ -369,12 +521,253 @@ async def post_reply(payload: ReplyRequest = Body(...), _=Depends(_require_api_k
     email = payload.email
     category = payload.category or ""
     sentiment = payload.sentiment or "Neutral"
+    mode = payload.mode or ""
+    sender = payload.sender or ""
     if not email:
         raise HTTPException(status_code=400, detail="missing email in request body")
 
-    inp = {"email": email, "category": category, "sentiment": sentiment}
+    inp = {"email": email, "category": category, "sentiment": sentiment, "mode": mode, "sender": sender}
     if payload.id:
         inp["id"] = payload.id
 
     reply = generate_reply_tool(json.dumps(inp))
     return {"reply": reply}
+
+
+@router.get("/auth/google/login")
+async def google_oauth_login(_=Depends(_require_api_key)):
+    """Redirect user to Google OAuth consent screen.
+
+    Requires environment variables:
+    - GOOGLE_CLIENT_ID
+    - GOOGLE_REDIRECT_URI
+
+    Requests scopes: Gmail readonly and compose.
+    Returns a redirect response to Google's OAuth endpoint.
+    """
+    client_id = os.getenv("GOOGLE_CLIENT_ID")
+    redirect_uri = os.getenv("GOOGLE_REDIRECT_URI")
+    if not client_id or not redirect_uri:
+        raise HTTPException(status_code=500, detail="GOOGLE_CLIENT_ID or GOOGLE_REDIRECT_URI not configured")
+
+    scopes = [
+        "https://www.googleapis.com/auth/gmail.readonly",
+        "https://www.googleapis.com/auth/gmail.compose",
+    ]
+
+    base = "https://accounts.google.com/o/oauth2/v2/auth"
+    params = {
+        "client_id": client_id,
+        "redirect_uri": redirect_uri,
+        "response_type": "code",
+        "scope": " ".join(scopes),
+        "access_type": "offline",
+        "prompt": "consent",
+    }
+
+    # Build query string safely
+    from urllib.parse import urlencode
+
+    url = f"{base}?{urlencode(params)}"
+    return RedirectResponse(url)
+
+
+@router.get("/auth/google/callback")
+async def google_oauth_callback(code: str = Query(...), state: str = Query(None)):
+    """Handle Google OAuth callback.
+
+    Exchange authorization code for access_token and refresh_token.
+    Stores tokens in memory.
+
+    Query params:
+    - code: Authorization code from Google
+    - state: Optional state param for CSRF protection
+
+    Redirects to frontend with success status.
+    """
+    client_id = os.getenv("GOOGLE_CLIENT_ID")
+    client_secret = os.getenv("GOOGLE_CLIENT_SECRET")
+    redirect_uri = os.getenv("GOOGLE_REDIRECT_URI")
+    frontend_url = os.getenv("FRONTEND_URL", "http://localhost:3000")
+
+    if not client_id or not client_secret or not redirect_uri:
+        raise HTTPException(
+            status_code=500,
+            detail="GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, or GOOGLE_REDIRECT_URI not configured"
+        )
+
+    # Exchange code for tokens
+    try:
+        import httpx
+        async with httpx.AsyncClient() as client:
+            response = await client.post(
+                "https://oauth2.googleapis.com/token",
+                data={
+                    "code": code,
+                    "client_id": client_id,
+                    "client_secret": client_secret,
+                    "redirect_uri": redirect_uri,
+                    "grant_type": "authorization_code",
+                },
+            )
+            response.raise_for_status()
+            tokens = response.json()
+    except Exception as e:
+        error_url = f"{frontend_url}?gmail_error={str(e)}"
+        return RedirectResponse(url=error_url, status_code=302)
+
+    # Extract tokens
+    access_token = tokens.get("access_token")
+    refresh_token = tokens.get("refresh_token")
+    expires_in = tokens.get("expires_in")
+
+    if not access_token:
+        error_url = f"{frontend_url}?gmail_error=No access_token received"
+        return RedirectResponse(url=error_url, status_code=302)
+
+    # Store tokens in memory (use a simple user ID or session ID)
+    user_id = "default_user"  # In production, use actual user ID from JWT or session
+    token_data = {
+        "access_token": access_token,
+        "refresh_token": refresh_token,
+        "expires_in": expires_in,
+        "token_type": tokens.get("token_type", "Bearer"),
+    }
+    store_oauth_tokens(user_id, token_data)
+
+    # Redirect back to frontend with success
+    success_url = f"{frontend_url}?gmail_connected=true"
+    return RedirectResponse(url=success_url, status_code=302)
+
+
+@router.post("/auth/google/refresh")
+async def refresh_google_token(user_id: str = Query("default_user"), _=Depends(_require_api_key)):
+    """Refresh Google OAuth access token using refresh_token.
+
+    Query params:
+    - user_id: User ID for token lookup (defaults to "default_user")
+
+    Returns refreshed token data or error if refresh fails.
+    """
+    tokens = await refresh_oauth_token(user_id)
+    
+    if not tokens:
+        raise HTTPException(
+            status_code=401,
+            detail="Token refresh failed. User may need to re-authenticate."
+        )
+    
+    return {
+        "status": "success",
+        "message": "Token refreshed successfully",
+        "access_token": tokens.get("access_token"),
+        "expires_in": tokens.get("expires_in"),
+        "expires_at": tokens.get("expires_at"),
+    }
+
+
+@router.post("/gmail/create-draft", response_model=GmailDraftResponse)
+async def create_gmail_draft(payload: GmailDraftRequest = Body(...), _=Depends(_require_api_key)):
+    """Create a Gmail draft message.
+
+    Uses stored OAuth token to authenticate with Gmail API.
+    Requires:
+    - Stored access_token in token storage
+    - Gmail API enabled in Google Cloud project
+
+    Request body:
+    - to: Recipient email address
+    - subject: Email subject line
+    - body: Email body (plain text)
+    - user_id: User ID for token lookup (defaults to "default_user")
+
+    Automatically refreshes token if expired and retries.
+    Returns draft_id and success status.
+    """
+    from utils.gmail_draft import create_gmail_draft as build_draft
+    import httpx
+
+    # Get stored access token
+    user_id = payload.user_id or "default_user"
+    tokens = get_oauth_tokens(user_id)
+    if not tokens or not tokens.get("access_token"):
+        raise HTTPException(
+            status_code=401,
+            detail=f"No access_token found for user {user_id}. Please authenticate via /api/auth/google/login first."
+        )
+
+    # Build the draft message
+    try:
+        draft_data = build_draft(payload.to, payload.subject, payload.body)
+    except Exception as e:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Failed to build draft message: {str(e)}"
+        )
+
+    # Helper function to call Gmail API
+    async def call_gmail_api(access_token: str) -> dict:
+        async with httpx.AsyncClient() as client:
+            response = await client.post(
+                "https://gmail.googleapis.com/gmail/v1/users/me/drafts",
+                json={
+                    "message": {
+                        "raw": draft_data["raw"]
+                    }
+                },
+                headers={
+                    "Authorization": f"Bearer {access_token}",
+                    "Content-Type": "application/json",
+                },
+            )
+            response.raise_for_status()
+            return response.json()
+
+    # Call Gmail API (with automatic retry on 401)
+    access_token = tokens["access_token"]
+    retry_count = 0
+    max_retries = 1
+    
+    while retry_count <= max_retries:
+        try:
+            result = await call_gmail_api(access_token)
+            break  # Success, exit loop
+        except httpx.HTTPStatusError as e:
+            # If 401 (Unauthorized) and we haven't retried yet, try to refresh token
+            if e.response.status_code == 401 and retry_count < max_retries:
+                refreshed_tokens = await refresh_oauth_token(user_id)
+                if refreshed_tokens and refreshed_tokens.get("access_token"):
+                    access_token = refreshed_tokens["access_token"]
+                    retry_count += 1
+                    continue  # Retry with new token
+                else:
+                    raise HTTPException(
+                        status_code=401,
+                        detail="Token expired and refresh failed. Please re-authenticate."
+                    )
+            
+            # Other HTTP errors
+            error_detail = "Failed to create draft"
+            try:
+                error_body = e.response.json()
+                error_detail = error_body.get("error", {}).get("message", error_detail)
+            except Exception:
+                pass
+            raise HTTPException(
+                status_code=e.response.status_code,
+                detail=f"Gmail API error: {error_detail}"
+            )
+        except Exception as e:
+            raise HTTPException(
+                status_code=500,
+                detail=f"Failed to call Gmail API: {str(e)}"
+            )
+
+    draft_id = result.get("id")
+    return GmailDraftResponse(
+        status="success",
+        message=f"Draft created successfully",
+        draft_id=draft_id,
+        to=payload.to,
+        subject=payload.subject,
+    )

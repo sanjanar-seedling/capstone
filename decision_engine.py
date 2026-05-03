@@ -4,6 +4,7 @@ import os
 
 
 URGENCY_KEYWORDS = ["urgent", "asap", "immediately", "right away", "as soon as possible"]
+CALENDAR_KEYWORDS = ["meeting", "demo", "deadline", "schedule a call", "schedule a meeting", "book a call", "calendar"]
 COMPLAINT_KEYWORDS = [
     "complaint",
     "not satisfied",
@@ -159,10 +160,27 @@ def recommend_action(email: Dict[str, Any], classification: str, score_data: Dic
     if isinstance(email, dict):
         body = (email.get("body") or "")
         subject = (email.get("subject") or "")
+        sender = (email.get("from") or email.get("sender") or "")
     else:
         subject = ""
+        sender = ""
 
     combined_text = " ".join([subject, body, summary or ""]).strip()
+    combined_text_lower = combined_text.lower()
+
+    contact_category = ""
+    contact_importance = 0
+    if sender:
+        try:
+            from utils.persistent_memory import get_contact
+
+            contact = get_contact(sender)
+            if contact:
+                contact_category = (contact.get("category") or "").strip().lower()
+                contact_importance = int(contact.get("importance_score", 0) or 0)
+        except Exception:
+            contact_category = ""
+            contact_importance = 0
 
     # Baseline priority and action
     base_priority = _priority_from_classification(classification_norm)
@@ -183,6 +201,39 @@ def recommend_action(email: Dict[str, Any], classification: str, score_data: Dic
         action = "ignore"
         priority = "low"
         reasons.append(f"Classified as {classification_norm}: low priority / ignore")
+
+    if contact_category == "investor":
+        action = "schedule"
+        priority = "high"
+        reasons.append("Contact memory marks this sender as an investor")
+    elif contact_category == "customer":
+        action = "reply"
+        priority = "high"
+        reasons.append("Contact memory marks this sender as a customer")
+    elif contact_category == "lead":
+        if action == "ignore":
+            action = "follow_up"
+        if priority == "low":
+            priority = "medium"
+        reasons.append("Contact memory marks this sender as a lead opportunity")
+    elif contact_category == "partner":
+        if action == "ignore":
+            action = "follow_up"
+        if priority == "low":
+            priority = "medium"
+        reasons.append("Contact memory marks this sender as a partner")
+
+    calendar_signal = any(keyword in combined_text_lower for keyword in CALENDAR_KEYWORDS)
+    if calendar_signal:
+        action = "schedule"
+        priority = "high" if priority != "low" else "medium"
+        reasons.append("Meeting, demo, or deadline language detected")
+        reasons.append("This requires scheduling")
+
+    if contact_importance >= 90:
+        priority = "high"
+    elif contact_importance >= 75 and priority == "low":
+        priority = "medium"
 
     # Apply user preference: ignore_sales
     if preferences.get("ignore_sales") and "sales" in classification_norm:

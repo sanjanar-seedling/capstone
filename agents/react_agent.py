@@ -132,7 +132,7 @@ def summarize_email_tool(input_text: str) -> str:
 
 
 def generate_reply_tool(input_text: str) -> str:
-    """Expects JSON: {"email":"...","category":"...","sentiment":"..."} or raw text.
+    """Expects JSON: {"email":"...","category":"...","sentiment":"...","mode":"..."} or raw text.
     Returns plain reply text.
     """
     try:
@@ -145,15 +145,19 @@ def generate_reply_tool(input_text: str) -> str:
         email = payload.get("email", "")
         category = payload.get("category", "")
         sentiment = payload.get("sentiment", "Neutral")
+        mode = payload.get("mode", "")
+        sender = payload.get("sender", "")
     except Exception:
         email = input_text
         category = ""
         sentiment = "Neutral"
+        mode = ""
+        sender = ""
 
-    reply = generate_reply(email, category, sentiment, use_model=False)
+    reply = generate_reply(email, category, sentiment, sender=sender, mode=mode, use_model=False)
     # persist reply to memory
     try:
-        from utils.persistent_memory import save_reply
+        from utils.persistent_memory import save_reply, register_contact_interaction
         email_id = None
         try:
             payload = json.loads(input_text)
@@ -161,6 +165,12 @@ def generate_reply_tool(input_text: str) -> str:
         except Exception:
             email_id = None
         save_reply(email_id, reply)
+        if sender:
+            register_contact_interaction(
+                sender,
+                classification=category or "lead",
+                summary=reply,
+            )
     except Exception:
         pass
     return reply
@@ -213,10 +223,10 @@ def generate_brief_tool(input_text: str) -> str:
         from tools.summarizer import summarize_email
         from tools.email_classifier import classify_email
         from tools.impact_scoring import score_email
+        from utils.persistent_memory import register_contact_interaction, get_all_summaries
     except Exception:
         return json.dumps({"error": "required tools not available"})
 
-    # parse args
     try:
         payload = json.loads(input_text)
         top_n = int(payload.get("top_n", 3))
@@ -260,26 +270,42 @@ def generate_brief_tool(input_text: str) -> str:
         cls = classify_email(e.get("body", ""), use_model=False)
         sc = score_email(e.get("body", ""), cls.get("category", ""), cls.get("urgency", "Low"), cls.get("sentiment", "Neutral"), use_model=False)
         summary = summarize_email(e.get("body", ""), use_model=False)
+        contact = register_contact_interaction(
+            e.get("from"),
+            classification=cls.get("category", "lead"),
+            subject=e.get("subject"),
+            summary=summary.get("summary") if isinstance(summary, dict) else summary,
+            importance_score=sc.get("score") if isinstance(sc, dict) else None,
+        )
+
+        contact_category = (contact.get("category") or "").lower()
+        contact_importance = int(contact.get("importance_score", 0) or 0)
+        score_value = max(_score_value(sc), contact_importance)
+        priority_value = _priority_value(sc.get("priority", "medium") if isinstance(sc, dict) else "medium")
+        if contact_category in ("investor", "customer"):
+            priority_value = max(priority_value, 3)
+        elif contact_category in ("lead", "partner"):
+            priority_value = max(priority_value, 2)
+
         scored.append({
             "email": e,
             "class": cls,
             "score": sc,
             "summary": summary,
-            "score_value": _score_value(sc),
-            "priority_value": _priority_value(sc.get("priority", "medium") if isinstance(sc, dict) else "medium"),
+            "contact": contact,
+            "score_value": score_value,
+            "priority_value": priority_value,
             "urgency_value": _urgency_value(cls.get("urgency", "Low") if isinstance(cls, dict) else "Low"),
         })
 
-    # Sort by business impact first, then priority/urgency.
     scored_sorted = sorted(
         scored,
         key=lambda x: (x["score_value"], x["priority_value"], x["urgency_value"]),
         reverse=True,
     )
-    top = scored_sorted[:top_n]
 
     brief_items = []
-    for item in top:
+    for item in scored_sorted[:top_n]:
         brief_items.append({
             "id": item["email"].get("id"),
             "subject": item["email"].get("subject"),
@@ -288,15 +314,23 @@ def generate_brief_tool(input_text: str) -> str:
             "summary": item["summary"],
         })
 
-    # 1) Top Priorities (always top 3 most important emails)
     top_priorities = []
     for item in scored_sorted[:3]:
         category = item["class"].get("category", "")
         urgency = item["class"].get("urgency", "Low")
         sentiment = item["class"].get("sentiment", "Neutral")
         score_value = item["score_value"]
+        contact = item.get("contact") or {}
 
         reasons = []
+        if contact.get("category") == "investor":
+            reasons.append("Known investor contact with high founder importance")
+        elif contact.get("category") == "customer":
+            reasons.append("Known customer contact with retention risk if ignored")
+        elif contact.get("category") == "lead":
+            reasons.append("Known lead contact with conversion potential")
+        elif contact.get("category") == "partner":
+            reasons.append("Known partner contact with strategic collaboration potential")
         if category == "Customer Issue":
             reasons.append("Direct customer pain with churn and trust risk")
         elif category in ("Investor Communication", "Investor"):
@@ -326,7 +360,6 @@ def generate_brief_tool(input_text: str) -> str:
             },
         })
 
-    # 2) Risks & Alerts
     risks_alerts = []
     for item in scored_sorted:
         category = item["class"].get("category", "")
@@ -354,7 +387,6 @@ def generate_brief_tool(input_text: str) -> str:
                 "consequence_if_ignored": "Deal may stall or go to a competitor, reducing near-term ARR pipeline.",
             })
 
-    # 3) Opportunities
     opportunities = []
     for item in scored_sorted:
         category = item["class"].get("category", "")
@@ -381,7 +413,6 @@ def generate_brief_tool(input_text: str) -> str:
                 "signal": "Positive talent signal can improve team execution velocity.",
             })
 
-    # 4) Suggested Action Plan (today)
     suggested_action_plan = []
     for idx, item in enumerate(scored_sorted[:3], start=1):
         subject = item["email"].get("subject")
@@ -403,7 +434,6 @@ def generate_brief_tool(input_text: str) -> str:
             step = f"P{idx}: Triage '{subject}' and close with a concrete owner and deadline."
         suggested_action_plan.append(step)
 
-    # 5) Key Insights (cross-email patterns)
     key_insights = []
     category_counts: Dict[str, int] = {}
     high_urgency = 0
@@ -418,9 +448,7 @@ def generate_brief_tool(input_text: str) -> str:
 
     if category_counts:
         dominant_cat = max(category_counts, key=lambda c: category_counts[c])
-        key_insights.append(
-            f"Most frequent signal: {dominant_cat} ({category_counts[dominant_cat]} email(s))."
-        )
+        key_insights.append(f"Most frequent signal: {dominant_cat} ({category_counts[dominant_cat]} email(s)).")
     if high_urgency:
         key_insights.append(f"{high_urgency} email(s) marked High urgency, indicating immediate execution pressure.")
     if negative_count:
@@ -430,7 +458,6 @@ def generate_brief_tool(input_text: str) -> str:
     if sales_count > 0 and investor_count > 0:
         key_insights.append("Both fundraising and revenue signals are active; prioritize responses that preserve momentum on both fronts.")
 
-    # Pattern analysis for cross-email business signals.
     customer_issue_count = category_counts.get("Customer Issue", 0)
     partnership_count = category_counts.get("Partnership", 0)
 
@@ -482,16 +509,6 @@ def generate_brief_tool(input_text: str) -> str:
     if not growth_signals:
         growth_signals.append("No explicit growth signal detected; opportunities may require proactive outreach.")
 
-    # Keep sections concise.
-    risks_alerts = risks_alerts[:5]
-    opportunities = opportunities[:5]
-    suggested_action_plan = suggested_action_plan[:5]
-    key_insights = key_insights[:5]
-    trends = trends[:5]
-    red_flags = red_flags[:5]
-    strategic_insights = strategic_insights[:5]
-    growth_signals = growth_signals[:5]
-
     brief = {
         "top_count": len(brief_items),
         "items": brief_items,
@@ -506,9 +523,8 @@ def generate_brief_tool(input_text: str) -> str:
         "strategic_insights": strategic_insights,
         "growth_signals": growth_signals,
     }
-    # include persisted summaries if available
+
     try:
-        from utils.persistent_memory import get_all_summaries
         persisted = get_all_summaries()
         if persisted:
             brief["persisted_summaries_count"] = len(persisted)

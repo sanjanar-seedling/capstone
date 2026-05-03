@@ -86,6 +86,7 @@ def _heuristic_classify(email: str) -> Dict:
 
     # urgency
     # urgency with hidden urgency detection
+    has_calendar_signal = any(x in text for x in ["meeting", "demo", "deadline", "schedule a call", "schedule a meeting", "book a call"])
     has_deadline = any(x in text for x in ["by friday", "by monday", "deadline", "this week", "before", "by "])
     has_money_risk = any(x in text for x in ["reallocate funds", "wire", "term sheet", "$", "investment", "funding", "lost deal", "miss this window"])
 
@@ -93,6 +94,8 @@ def _heuristic_classify(email: str) -> Dict:
         urgency = "High"
     elif has_deadline and has_money_risk:
         urgency = "High"
+    elif has_calendar_signal:
+        urgency = "Medium"
     elif any(x in text for x in ["soon", "this week", "by friday", "next week", "follow up", "review"]):
         urgency = "Medium"
     else:

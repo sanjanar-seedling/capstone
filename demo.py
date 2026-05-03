@@ -8,10 +8,47 @@ Simulates a founder inbox and showcases the full analysis pipeline.
 """
 
 import json
+import os
 import sys
 
 
-# Sample emails for demonstration
+def _load_competition_emails():
+    base_dir = os.path.dirname(__file__)
+    sample_path = os.path.join(base_dir, "data", "sample_emails.json")
+    try:
+        with open(sample_path, "r") as handle:
+            emails = json.load(handle)
+            if isinstance(emails, list) and len(emails) >= 3:
+                return emails[:3]
+    except Exception:
+        pass
+
+    return [
+        {
+            "id": "1",
+            "from": "investor@example.com",
+            "subject": "Follow-up on investment",
+            "body": "Following up: we're ready to lead the round but need final terms in two weeks.",
+            "date": "2026-04-28",
+        },
+        {
+            "id": "2",
+            "from": "customer@acme.com",
+            "subject": "Dashboard outage",
+            "body": "We're unable to access the dashboard since 10:00 UTC; this blocks our operations.",
+            "date": "2026-04-28",
+        },
+        {
+            "id": "3",
+            "from": "lead@company.com",
+            "subject": "Interested in pricing",
+            "body": "Can you share pricing and schedule a demo next week?",
+            "date": "2026-04-27",
+        },
+    ]
+
+
+# Sample emails for the full demo
 SAMPLE_EMAILS = [
     {
         "id": "inv_001",
@@ -205,5 +242,78 @@ def run_demo():
     print()
 
 
+def run_competition_demo():
+    """Run the compact 2-minute competition demo using 3 founder emails."""
+    try:
+        from tools.email_classifier import classify_email
+        from tools.impact_scoring import score_email
+        from tools.summarizer import summarize_email
+        from decision_engine import recommend_action, load_preferences
+    except ImportError as e:
+        print(f"Error: Failed to import required modules: {e}", file=sys.stderr)
+        sys.exit(1)
+
+    emails = _load_competition_emails()
+    preferences = load_preferences()
+
+    print("\n" + _format_separator("="))
+    print("FOUNDERS INTELLIGENCE AGENT — COMPETITION DEMO")
+    print(_format_separator("="))
+    print("Goal: show dashboard -> AI prioritization -> item click -> suggested action -> reply -> Gmail draft\n")
+
+    print("STEP 1/4: Show dashboard")
+    print("- 3 emails loaded")
+    print("- Top priority items sorted by business impact")
+    print("- Investor / Customer / Lead signals are pre-highlighted\n")
+
+    for idx, email in enumerate(emails, 1):
+        print(_format_separator("-", 60))
+        print(f"ITEM {idx}: {email['subject']}")
+        print(f"From: {email['from']}")
+
+        classification = classify_email(email["body"], use_model=False)
+        score_data = score_email(
+            email["body"],
+            category=classification.get("category", ""),
+            urgency=classification.get("urgency", "Low"),
+            sentiment=classification.get("sentiment", "Neutral"),
+            use_model=False,
+        )
+        summary = summarize_email(email["body"], use_model=False).get("summary", "(summary unavailable)")
+        recommendation = recommend_action(
+            email={"subject": email["subject"], "body": email["body"], "from": email["from"]},
+            classification=classification.get("category", ""),
+            score_data=score_data,
+            summary=summary,
+            preferences=preferences,
+        )
+
+        print("\nSTEP 2/4: AI prioritization")
+        print(f"- Category: {classification.get('category')}")
+        print(f"- Urgency: {classification.get('urgency')}")
+        print(f"- Score: {score_data.get('score', 0)}/100")
+        print(f"- Why: {', '.join(score_data.get('reasons', [])[:3])}")
+
+        print("\nSTEP 3/4: Suggested action")
+        print(f"- Action: {recommendation.get('action', 'follow_up')}")
+        print(f"- Reason: {', '.join(recommendation.get('reasons', [])[:2])}")
+        print(f"- Suggested outcome: {recommendation.get('adjustment_reason') or 'Move forward with the recommended action.'}")
+
+        print("\nSTEP 4/4: Generate reply + Gmail draft")
+        print(f"- Reply preview: {summary}")
+        print("- Create Gmail draft: ready")
+        print("- Open Gmail: drafts folder\n")
+
+    print(_format_separator("=", 70))
+    print("DEMO COMPLETE")
+    print(_format_separator("=", 70))
+    print("Talk track: dashboard -> click item -> show suggestion -> generate reply -> create draft")
+    print("Total run time target: under 2 minutes")
+    print()
+
+
 if __name__ == "__main__":
-    run_demo()
+    if len(sys.argv) > 1 and sys.argv[1].lower() in ("competition", "capstone", "fast"):
+        run_competition_demo()
+    else:
+        run_demo()

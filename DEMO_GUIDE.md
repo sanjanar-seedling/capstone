@@ -38,6 +38,28 @@ source .venv/bin/activate
 
 ## 🎬 Demo Flow (10-15 minutes)
 
+### **Competition Demo Mode (under 2 minutes)**
+
+Run the compact scenario:
+```bash
+python3 demo.py competition
+```
+
+Use these three emails:
+- Investor: funding deadline in two weeks
+- Customer: dashboard outage blocking operations
+- Lead: demo request with pricing question
+
+Fast story to tell:
+1. Show dashboard with the 3 emails.
+2. Show AI prioritization: investor first, customer second, lead third.
+3. Click each item and read the explanation card.
+4. Show suggested action.
+5. Generate reply.
+6. Create Gmail draft.
+
+Key line to use: "The app turns three emails into a prioritized action list, a reply, and a Gmail draft in under two minutes."
+
 ### **Part 1: Introduction (1-2 min)**
 
 **Say**: "This is an AI email intelligence system built for startup founders. It automatically analyzes incoming emails and recommends actions based on business impact."

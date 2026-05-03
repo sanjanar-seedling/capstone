@@ -16,6 +16,8 @@ class ReplyRequest(BaseModel):
     email: str = Field(..., description="Raw email body to reply to")
     category: Optional[str] = Field(None, description="Detected category (optional)")
     sentiment: Optional[str] = Field(None, description="Detected sentiment (optional)")
+    mode: Optional[str] = Field(None, description="Workflow mode (investor, customer, sales)")
+    sender: Optional[str] = Field(None, description="Email sender address or name")
     id: Optional[str] = Field(None, description="Optional email id to persist reply against")
 
 
@@ -60,6 +62,7 @@ class ProcessedItemModel(BaseModel):
     classification: ClassificationModel
     score: ScoreModel
     summary: SummaryModel
+    recommended_action: Optional["RecommendationModel"] = Field(None, description="Suggested action for the email")
 
 
 class EmailsResponse(BaseModel):
@@ -131,3 +134,18 @@ class AnalyzeResponse(BaseModel):
     score_reasons: Optional[list[str]] = Field(default_factory=list, description="Reasons for the score")
     summary: str = Field(..., description="Email summary")
     recommended_action: RecommendationModel = Field(..., description="Recommended action for the email")
+
+
+class GmailDraftRequest(BaseModel):
+    to: str = Field(..., description="Recipient email address")
+    subject: str = Field(..., description="Email subject line")
+    body: str = Field(..., description="Email body (plain text)")
+    user_id: Optional[str] = Field(default="default_user", description="User ID for token lookup")
+
+
+class GmailDraftResponse(BaseModel):
+    status: str = Field(..., description="Status of draft creation (success/error)")
+    message: str = Field(..., description="Success or error message")
+    draft_id: Optional[str] = Field(None, description="Gmail draft ID if successful")
+    to: str = Field(..., description="Draft recipient")
+    subject: str = Field(..., description="Draft subject")
